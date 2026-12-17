@@ -1,15 +1,30 @@
-name: 🚀 Build Yubico Authenticator to AppImage
+name: 🚀 Build AppImage
 
 on:
   workflow_dispatch:
+    inputs:
+      arch:
+        description: "⚙️ Arquitectura"
+        required: true
+        type: choice
+        default: x64
+        options:
+          - x64
+          - arm64
+      version:
+        description: "📦 Versión (ej. 7.5.2). Vacío = última publicada"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-appimage:
-    runs-on: ubuntu-latest
-    name: Build AppImage
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    name: Build AppImage (${{ inputs.arch }})
+    env:
+      BASE_URL: https://developers.yubico.com/yubioath-flutter/Releases
 
     steps:
     - name: 📥 Checkout repository
@@ -17,55 +32,101 @@ jobs:
 
     - name: 📦 Install dependencies
       run: |
-        sudo apt update
-        sudo apt install -y wget tar gzip libfuse2
+        sudo apt-get update
+        sudo apt-get install -y wget curl tar gzip libfuse2t64
 
-    - name: 🌐 Download latest Yubico package
+    - name: 🔎 Resolve version
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_ARCH: ${{ inputs.arch }}
       run: |
-        echo "⬇️ Downloading latest Yubico Authenticator from source..."
-        wget -q --show-progress https://developers.yubico.com/yubioath-flutter/Releases/yubico-authenticator-7.5.2-linux-x64.tar.gz -O latest.tar.gz
-        tar -tf latest.tar.gz | head -n5
+        set -euo pipefail
+        PAGE=$(curl -fsSL --retry 3 "$BASE_URL/")
+
+        # Última versión que tenga tarball Linux para esta arquitectura
+        # (algunas releases, como la 7.5.1, solo traen Windows)
+        LATEST=$(echo "$PAGE" \
+          | grep -oE "yubico-authenticator-[0-9]+\.[0-9]+\.[0-9]+-linux-${INPUT_ARCH}\.tar\.gz" \
+          | sed -E 's/yubico-authenticator-([0-9.]+)-linux.*/\1/' \
+          | sort -Vu | tail -n1 || true)
+
+        VERSION="${INPUT_VERSION#v}"
+        VERSION="${VERSION:-$LATEST}"
+
+        if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::Versión no válida o no detectada: '$VERSION'"
+          exit 1
+        fi
+
+        FILE="yubico-authenticator-${VERSION}-linux-${INPUT_ARCH}.tar.gz"
+        # Hasta la 7.4.x solo existía x64, sin sufijo de arquitectura
+        if ! grep -qF "$FILE" <<< "$PAGE" && [[ "$INPUT_ARCH" == "x64" ]]; then
+          FILE="yubico-authenticator-${VERSION}-linux.tar.gz"
+        fi
+
+        if ! grep -qF "$FILE" <<< "$PAGE"; then
+          echo "::error::No hay paquete Linux $INPUT_ARCH para la versión $VERSION"
+          exit 1
+        fi
+
+        IS_LATEST=false
+        if [[ "$VERSION" == "$LATEST" ]]; then IS_LATEST=true; fi
+
+        {
+          echo "VERSION=$VERSION"
+          echo "FILE=$FILE"
+          echo "IS_LATEST=$IS_LATEST"
+          echo "ARCH=$(uname -m)"
+        } >> "$GITHUB_ENV"
+
+        echo "✅ Versión $VERSION ($FILE)"
+
+    - name: 🌐 Download Yubico package
+      run: |
+        set -euo pipefail
+        wget -q --show-progress "$BASE_URL/$FILE" -O latest.tar.gz
         tar -zxvf latest.tar.gz
 
     - name: 🔧 Build AppImage
       run: |
+        set -euo pipefail
         SCRIPT="$GITHUB_WORKSPACE/yubico-generator.sh"
-        TAR="$GITHUB_WORKSPACE/latest.tar.gz"
 
         if [ ! -f "$SCRIPT" ]; then
-          echo "❌ Script not found!"
+          echo "::error::Script not found: $SCRIPT"
           ls -l
           exit 1
         fi
 
-        chmod +x "$SCRIPT"
         export HOME="$GITHUB_WORKSPACE"
+        touch .build-start
+        sh "$SCRIPT" "$GITHUB_WORKSPACE/latest.tar.gz"
 
-        sh "$SCRIPT" "$TAR"
+        # Localiza el AppImage recién generado, sea cual sea el nombre que le ponga el script
+        BUILT=$(find . -maxdepth 1 -type f -iname 'yubi*.AppImage' -newer .build-start | head -n1)
 
-        ARCH=$(uname -m)
-        echo "ARCH=$ARCH" >> $GITHUB_ENV
-
-        # Obtener versión directamente del tarball (corrección)
-        VERSION=$(tar -tf "$TAR" | head -n1 | cut -d/ -f1 | sed -E 's/yubico-authenticator-(.*)-linux/\1/')
-        echo "VERSION=$VERSION" >> $GITHUB_ENV
-
-        APPIMAGE_NAME="yubikey-authenticator-${VERSION}-${ARCH}.AppImage"
-
-        if [ ! -f "$GITHUB_WORKSPACE/$APPIMAGE_NAME" ]; then
-          echo "❌ AppImage no generado!"
-          ls -l "$GITHUB_WORKSPACE/YubicoAuthenticator.AppDir" || true
+        if [ -z "$BUILT" ]; then
+          echo "::error::AppImage no generado"
+          ls -l . YubicoAuthenticator.AppDir || true
           exit 1
         fi
 
-        echo "✅ AppImage ready: $APPIMAGE_NAME"
-        ls -l "$GITHUB_WORKSPACE"
+        # La arquitectura del binario debe coincidir con la solicitada
+        file "$BUILT" | grep -qE "$([ "$ARCH" = aarch64 ] && echo 'ARM aarch64' || echo 'x86-64')" \
+          || { echo "::error::Arquitectura incorrecta"; file "$BUILT"; exit 1; }
+
+        APPIMAGE_NAME="yubikey-authenticator-${VERSION}-${ARCH}.AppImage"
+        [ "$BUILT" = "./$APPIMAGE_NAME" ] || mv "$BUILT" "$APPIMAGE_NAME"
+        echo "APPIMAGE_NAME=$APPIMAGE_NAME" >> "$GITHUB_ENV"
+        ls -l "$APPIMAGE_NAME"
 
     - name: 🚀 Upload AppImage to GitHub Releases
       uses: softprops/action-gh-release@v3
       with:
         tag_name: ${{ env.VERSION }}
-        files: ${{ github.workspace }}/yubikey-authenticator-${{ env.VERSION }}-${{ env.ARCH }}.AppImage
+        files: ${{ github.workspace }}/${{ env.APPIMAGE_NAME }}
+        fail_on_unmatched_files: true
+        make_latest: ${{ env.IS_LATEST }}
         generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
